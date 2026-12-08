@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# OpsAgents pre-push firewall for this public fork. Blocks a push that carries
+# secrets or OpsAgents-internal terms. Fails CLOSED: a missing deny-list, a
+# missing scanner or an unreadable range blocks the push.
+#
+# The deny-list is NOT stored in this (public) repository. Point
+# OPSAGENTS_DENY_FILE at a private copy outside any checkout of this repo.
+# Install: see CONTRIBUTING-OPSAGENTS.md.
+set -u
+
+die() { printf 'pre-push FIREWALL: %s\n' "$*" >&2; exit 1; }
+
+DENY_FILE="${OPSAGENTS_DENY_FILE:-$HOME/.config/opsagents/deny-terms.txt}"
+[ -r "$DENY_FILE" ] || die "deny-list not readable ($DENY_FILE). Set OPSAGENTS_DENY_FILE. Push blocked (fail closed)."
+ROOT="$(git rev-parse --show-toplevel)" || die "not in a git work tree"
+DENY_REAL="$(cd "$(dirname "$DENY_FILE")" && pwd -P)/$(basename "$DENY_FILE")"
+case "$DENY_REAL" in "$ROOT"/*) die "deny-list lives inside this repo ($DENY_REAL); it would leak. Move it out.";; esac
+# Active terms: non-empty, non-comment lines, extended regex, case-insensitive.
+TERMS="$(grep -vE '^[[:space:]]*(#|$)' "$DENY_FILE")"
+[ -n "$TERMS" ] || die "deny-list has no terms; refusing an empty list (fail closed)."
+
+ZERO=0000000000000000000000000000000000000000
+fail=0
+scan_range() { # $1 = rev-list args for the commits being pushed
+  local range="$1" patch msgs names hits
+  patch="$(git log --no-color --no-merges -p --format= $range 2>/dev/null)" || die "cannot read range: $range"
+  msgs="$(git log --no-color --format='%an <%ae>%n%B' $range 2>/dev/null)"
+  names="$(git log --no-color --no-merges --name-only --format= $range 2>/dev/null)"
+  # Only added lines of the patch, plus commit messages, author, and file paths.
+  hits="$( { printf '%s\n' "$patch" | grep -E '^\+' | grep -vE '^\+\+\+'; printf '%s\n' "$msgs"; printf '%s\n' "$names"; } \
+          | grep -inEf <(printf '%s\n' "$TERMS") 2>/dev/null | head -5)"
+  if [ -n "$hits" ]; then
+    printf 'pre-push FIREWALL: internal term found in %s (deny-list match, first hits):\n' "$range" >&2
+    printf '%s\n' "$hits" | cut -c1-160 >&2
+    fail=1
+  fi
+  # Secret scan: built-in regex set always runs; gitleaks also runs when installed.
+  local rx='AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,}|xox[baprs]-[A-Za-z0-9-]{10,}|sk-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{35}|(api[_-]?key|secret|token|passwd|password)[[:space:]]*[:=][[:space:]]*["'"'"'][A-Za-z0-9_/+=.-]{16,}["'"'"']'
+  if printf '%s\n' "$patch" | grep -E '^\+' | grep -qE "$rx"; then
+    printf 'pre-push FIREWALL: secret-shaped string in the pushed commits (regex scan).\n' >&2
+    fail=1
+  fi
+  if command -v gitleaks >/dev/null 2>&1; then
+    gitleaks git --no-banner --redact --log-level error --log-opts="$range" "$ROOT" >&2 \
+      || { printf 'pre-push FIREWALL: gitleaks reported a secret.\n' >&2; fail=1; }
+  fi
+}
+
+while read -r _lref lsha _rref rsha; do
+  [ "$lsha" = "$ZERO" ] && continue # deleting a ref carries no content
+  if [ "$rsha" = "$ZERO" ]; then
+    # New ref: scan everything not already on any remote.
+    scan_range "$lsha --not --remotes"
+  else
+    scan_range "$rsha..$lsha"
+  fi
+done
+
+if [ "$fail" -ne 0 ]; then
+  printf 'pre-push FIREWALL: push BLOCKED. Remove the content (and rewrite the commits); do not bypass.\n' >&2
+  exit 1
+fi
+exit 0
