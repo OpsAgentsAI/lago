@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+# Pre-push firewall for this public fork. Blocks a push that carries secrets or
+# internal terms. Fails CLOSED: a missing, empty or invalid deny-list, an
+# unreadable range or a failing scanner blocks the push.
+#
+# The deny-list is NOT stored in this (public) repository. Point
+# OPSAGENTS_DENY_FILE at a private copy outside any checkout of this repo.
+# Install and limits: see CONTRIBUTING-FORK.md.
+#
+# Scanned for every pushed ref: the local and remote ref names, the added lines,
+# file names, author and committer fields and messages of every pushed commit
+# (merge commits included, diffed against their first parent), and the full
+# text of annotated tags.
+set -u
+
+die() { printf 'pre-push FIREWALL: %s Push blocked (fail closed).\n' "$*" >&2; exit 1; }
+
+DENY_FILE="${OPSAGENTS_DENY_FILE:-$HOME/.config/lago-fork/deny-terms.txt}"
+[ -r "$DENY_FILE" ] || die "deny-list not readable ($DENY_FILE). Set OPSAGENTS_DENY_FILE."
+ROOT="$(git rev-parse --show-toplevel)" || die "not in a git work tree."
+DENY_REAL="$(cd "$(dirname "$DENY_FILE")" && pwd -P)/$(basename "$DENY_FILE")"
+case "$DENY_REAL" in "$ROOT"/*) die "deny-list lives inside this repo ($DENY_REAL); it would leak. Move it out.";; esac
+
+TMP="$(mktemp -d)" || die "cannot create a temp dir."
+trap 'rm -rf "$TMP"' EXIT
+
+# Active terms: non-empty, non-comment lines, extended regex, case-insensitive.
+grep -vE '^[[:space:]]*(#|$)' "$DENY_FILE" > "$TMP/terms"
+[ -s "$TMP/terms" ] || die "deny-list has no terms; refusing an empty list."
+
+# Validate every term on its own. grep exits 2 on an invalid regex; one bad
+# line must never switch the whole firewall off, so it blocks instead.
+n=0
+while IFS= read -r term || [ -n "$term" ]; do
+  n=$((n + 1))
+  printf '' | grep -iE -e "$term" >/dev/null 2>&1
+  [ $? -eq 2 ] && die "invalid regex in the deny-list (active term #$n of $DENY_FILE). Fix the line."
+done < "$TMP/terms"
+
+fail=0
+ZERO_RE='^0+$'
+
+# match_terms <label> <file>: grep the file against the deny-list. Exit 0 = hit,
+# 1 = clean; anything else (2 = invalid regex or I/O error) blocks the push.
+match_terms() {
+  local label="$1" file="$2" rc
+  grep -inEf "$TMP/terms" -- "$file" > "$TMP/hits" 2> "$TMP/grep.err"
+  rc=$?
+  case "$rc" in
+    0)
+      printf 'pre-push FIREWALL: internal term found in %s (deny-list match, first hits):\n' "$label" >&2
+      head -5 "$TMP/hits" | cut -c1-160 >&2
+      fail=1 ;;
+    1) ;;
+    *) die "deny-list grep failed (exit $rc) on $label: $(head -1 "$TMP/grep.err")" ;;
+  esac
+}
+
+# Text of an annotated tag (and of any tag it points to). Empty for a non-tag.
+tag_text() {
+  local obj="$1" depth=0
+  while [ "$(git cat-file -t "$obj" 2>/dev/null)" = "tag" ] && [ "$depth" -lt 10 ]; do
+    git cat-file -p "$obj" || return 1
+    obj="$(git cat-file -p "$obj" | sed -n 's/^object //p' | head -1)"
+    depth=$((depth + 1))
+  done
+}
+
+scan_ref() { # $1 local ref, $2 local sha, $3 remote ref, $4 remote sha
+  local lref="$1" lsha="$2" rref="$3" rsha="$4" corpus="$TMP/corpus"
+  local -a range
+  if [[ "$rsha" =~ $ZERO_RE ]]; then
+    range=("$lsha" --not --remotes) # new ref: everything not already on a remote
+  else
+    range=("$rsha..$lsha")
+  fi
+  local label="${rref} (${range[*]})"
+  : > "$corpus"
+  # Ref names: a branch or tag name is public the moment it is pushed.
+  printf 'ref: %s\nref: %s\n' "$lref" "$rref" >> "$corpus"
+  # Annotated tag messages and tagger.
+  tag_text "$lsha" >> "$corpus" || die "cannot read tag object $lsha."
+  # Commit messages, author and committer fields (merges included).
+  git log --no-color --format='%an <%ae>%n%cn <%ce>%n%B' "${range[@]}" >> "$corpus" \
+    || die "cannot read commit messages for $label."
+  # Added lines and file names, merges diffed against their first parent so
+  # content that only a merge commit introduces is scanned too.
+  git log --no-color --diff-merges=first-parent -p --format= "${range[@]}" > "$TMP/patch" \
+    || die "cannot read the patch for $label."
+  grep -E '^\+' "$TMP/patch" >> "$corpus"
+  [ $? -le 1 ] || die "cannot filter the patch for $label."
+  git log --no-color --diff-merges=first-parent --name-only --format= "${range[@]}" >> "$corpus" \
+    || die "cannot read file names for $label."
+
+  match_terms "$label" "$corpus"
+
+  # Secret scan: built-in regex set always runs; gitleaks also runs when installed.
+  local rx='AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,}|xox[baprs]-[A-Za-z0-9-]{10,}|sk-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{35}|(api[_-]?key|secret|token|passwd|password)[[:space:]]*[:=][[:space:]]*["'"'"'][A-Za-z0-9_/+=.-]{16,}["'"'"']'
+  local rc
+  grep -qE "$rx" -- "$corpus" 2> "$TMP/grep.err"
+  rc=$?
+  case "$rc" in
+    0) printf 'pre-push FIREWALL: secret-shaped string in %s (regex scan).\n' "$label" >&2; fail=1 ;;
+    1) ;;
+    *) die "secret regex scan failed (exit $rc): $(head -1 "$TMP/grep.err")" ;;
+  esac
+  if command -v gitleaks >/dev/null 2>&1; then
+    gitleaks git --no-banner --redact --log-level error --log-opts="${range[*]}" "$ROOT" >&2 \
+      || { printf 'pre-push FIREWALL: gitleaks reported a secret.\n' >&2; fail=1; }
+  fi
+}
+
+while read -r lref lsha rref rsha; do
+  [[ "$lsha" =~ $ZERO_RE ]] && continue # deleting a remote ref carries no content
+  scan_ref "$lref" "$lsha" "$rref" "$rsha"
+done
+
+if [ "$fail" -ne 0 ]; then
+  printf 'pre-push FIREWALL: push BLOCKED. Remove the content (rename the ref, rewrite the commits or tag); do not bypass.\n' >&2
+  exit 1
+fi
+exit 0
