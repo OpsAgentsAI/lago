@@ -56,6 +56,8 @@ jobs:
           mkdir -p "$RUNNER_TEMP/bin"
           tar -xzf "$RUNNER_TEMP/$tarball" -C "$RUNNER_TEMP/bin" gitleaks
           "$RUNNER_TEMP/bin/gitleaks" version
+          # On PATH so the self-test also covers the gitleaks cases.
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
 
       - name: Self-test the scanner (synthetic deny-list)
         run: bash .github/content-firewall/selftest.sh
