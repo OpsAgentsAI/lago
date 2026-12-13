@@ -1,0 +1,79 @@
+name: content-firewall
+
+# Blocks a branch or pull request on this public fork that would publish a
+# secret or a term from a private deny-list. Scans the commits (added lines,
+# file names, messages, author fields), the branch name, and the pull request
+# title and body.
+#
+# The deny-list is NOT in this repository. It is fetched at run time from a
+# private repository with a read-only deploy key held in repository secrets
+# (see .github/content-firewall/README.md). Without those secrets, or when the
+# list cannot be read, the job fails: it never passes unchecked. Neither the
+# list nor a matched text is ever printed; the log names only commit, file
+# and line.
+#
+# Pull requests use pull_request_target so the check always runs the
+# workflow and scanner from the base branch: a pull request cannot edit
+# them to switch the check off. The pull request head is fetched as data and
+# never executed. `edited` re-runs the check when the title or body changes.
+
+on:
+  push:
+    branches: ['**']
+  pull_request_target:
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: content-firewall-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  content-firewall:
+    name: content-firewall
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GITLEAKS_VERSION: 8.30.1
+      GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+    steps:
+      - name: Check out (base branch for pull requests, pushed commit for pushes)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.base.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install gitleaks (pinned release, sha256 verified)
+        run: |
+          set -euo pipefail
+          tarball="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -fsSL -o "$RUNNER_TEMP/$tarball" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/${tarball}"
+          echo "${GITLEAKS_SHA256}  $RUNNER_TEMP/$tarball" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bin"
+          tar -xzf "$RUNNER_TEMP/$tarball" -C "$RUNNER_TEMP/bin" gitleaks
+          "$RUNNER_TEMP/bin/gitleaks" version
+
+      - name: Self-test the scanner (synthetic deny-list)
+        run: bash .github/content-firewall/selftest.sh
+
+      - name: Fetch the private deny-list (fails closed)
+        env:
+          DENY_LIST_REPO: ${{ secrets.DENY_LIST_REPO }}
+          DENY_LIST_DEPLOY_KEY: ${{ secrets.DENY_LIST_DEPLOY_KEY }}
+          DENY_LIST_PATH: ${{ secrets.DENY_LIST_PATH }}
+        run: bash .github/content-firewall/fetch-deny-list.sh "$RUNNER_TEMP/content-firewall/deny-terms.txt"
+
+      - name: Scan
+        env:
+          CF_DENY_FILE: ${{ runner.temp }}/content-firewall/deny-terms.txt
+          CF_GITLEAKS: ${{ runner.temp }}/bin/gitleaks
+          CONTENT_FIREWALL_REQUIRE_GITLEAKS: '1'
+        run: bash .github/content-firewall/ci-run.sh
+
+      - name: Remove the deny-list
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/content-firewall"
