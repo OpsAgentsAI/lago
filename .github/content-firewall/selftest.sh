@@ -127,6 +127,12 @@ gitc add .gitattributes plain.txt; gitc commit -q -m "attrs"
 run_scan 1 "term in a file marked '-diff' blocks" --deny "$T/deny" --range "$BASE..HEAD"
 expect_out "'-diff' file hit names file:line" "plain.txt:1"
 
+# 9c bytes that are not valid UTF-8 do not stop the scan
+branch_from_base badutf8
+printf 'x \377\376 y\n%s\n' "$TERM_A" > "$R/latin.txt"; gitc add latin.txt; gitc commit -q -m "latin"
+run_scan 1 "term after invalid UTF-8 bytes blocks" --deny "$T/deny" --range "$BASE..HEAD"
+expect_out "invalid-UTF-8 file hit names file:line" "latin.txt:2"
+
 # 10 secret-shaped string (built at run time)
 branch_from_base secret
 key="AKIA""QWERTYUIOPASDFGH"
@@ -194,6 +200,13 @@ ci 1 "pull request with a term in its body blocks" pull_request_target \
   "{\"pull_request\":{\"number\":1,\"title\":\"Fix\",\"body\":\"line one\\nsee $TERM_A\",\"head\":{\"sha\":\"$CLEAN\",\"ref\":\"clean\"},\"base\":{\"sha\":\"$BASE\"}}}"
 expect_out "pull request body hit names its line" "pull request body:2"
 ci 1 "unsupported event blocks" workflow_dispatch "{}"
+# commits already public upstream are skipped; without the upstream they block
+U="$T/upstream.git"
+git init -q --bare "$U"
+git -C "$R" push -q "$U" "added:refs/heads/main" > /dev/null 2>&1
+SYNC="{\"ref\":\"refs/heads/sync\",\"before\":\"0000000000000000000000000000000000000000\",\"after\":\"$ADDED\",\"deleted\":false,\"repository\":{\"default_branch\":\"main\"}}"
+CF_UPSTREAM_URL="$U" ci 0 "push of commits already on upstream main passes" push "$SYNC"
+CF_UPSTREAM_URL="$T/missing.git" ci 1 "unreachable upstream: every commit is scanned" push "$SYNC"
 
 # Optional: the real list and its probes (printed by number only)
 if [ -n "$REAL" ]; then

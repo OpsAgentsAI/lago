@@ -13,7 +13,7 @@
 #   --deny      deny-list: one extended regex per line, matched
 #               case-insensitively; blank lines and '#' comments are ignored.
 #   --range     rev-list arguments selecting the commits to scan, split on
-#               spaces, e.g. "BASE..HEAD" or "HEAD --not origin/main".
+#               spaces, e.g. "BASE..HEAD" or "HEAD ^origin/main".
 #   --ref       a branch name that becomes public.
 #   --text      extra public text; LABEL names it in the report.
 #   --gitleaks  path to a gitleaks binary; also runs gitleaks over the range
@@ -90,7 +90,7 @@ for f in "${TEXT_FILES[@]+"${TEXT_FILES[@]}"}"; do
   label="${TEXT_LABELS[$i]}"
   i=$((i + 1))
   [ -f "$f" ] && [ -r "$f" ] || die "text '$label' is unreadable."
-  awk -v lab="$label" -v corpus="$TMP/corpus" -v loc="$TMP/loc" \
+  LC_ALL=C awk -v lab="$label" -v corpus="$TMP/corpus" -v loc="$TMP/loc" \
     '{ print >> corpus; printf "-\t%s\t%d\n", lab, NR >> loc }' "$f" || die "cannot read text '$label'."
 done
 
@@ -112,19 +112,19 @@ if [ -n "$RANGE" ]; then
     short="$(git rev-parse --short=9 "$c")" || die "cannot read commit."
     git log -1 --no-color --format='%an <%ae>%n%cn <%ce>%n%B' "$c" > "$TMP/msg" 2> /dev/null \
       || die "cannot read the message of commit $short."
-    awk -v c="$short" -v corpus="$TMP/corpus" -v loc="$TMP/loc" \
+    LC_ALL=C awk -v c="$short" -v corpus="$TMP/corpus" -v loc="$TMP/loc" \
       '{ print >> corpus; printf "%s\tcommit author, committer or message\t%d\n", c, NR >> loc }' "$TMP/msg" \
       || die "cannot record the message of commit $short."
     git -c core.quotePath=false show --no-color --no-ext-diff --no-textconv --diff-merges=first-parent \
         --format= --name-only -z "$c" > "$TMP/names" 2> /dev/null || die "cannot read the file names of commit $short."
-    tr '\000' '\n' < "$TMP/names" | awk -v c="$short" -v corpus="$TMP/corpus" -v loc="$TMP/loc" \
+    tr '\000' '\n' < "$TMP/names" | LC_ALL=C awk -v c="$short" -v corpus="$TMP/corpus" -v loc="$TMP/loc" \
       'NF { print >> corpus; printf "%s\tfile name\t%d\n", c, NR >> loc }' || die "cannot record file names."
     # --text: a file git would call binary (a NUL byte, or a '-diff' attribute
     # that the pushed commit itself can set) is still published, so scan it.
     git -c core.quotePath=false show --text --no-color --no-ext-diff --no-textconv --diff-merges=first-parent \
         -U0 --format= "$c" > "$TMP/patch.raw" 2> /dev/null || die "cannot read the patch of commit $short."
     LC_ALL=C tr '\000' ' ' < "$TMP/patch.raw" > "$TMP/patch" || die "cannot read the patch of commit $short."
-    awk -v c="$short" -v corpus="$TMP/corpus" -v loc="$TMP/loc" "$PATCH_AWK" "$TMP/patch" \
+    LC_ALL=C awk -v c="$short" -v corpus="$TMP/corpus" -v loc="$TMP/loc" "$PATCH_AWK" "$TMP/patch" \
       || die "cannot parse the patch of commit $short."
   done < "$TMP/commits"
 fi

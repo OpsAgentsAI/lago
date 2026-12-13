@@ -6,12 +6,16 @@
 #   CF_DENY_FILE   the fetched deny-list
 #   CF_GITLEAKS    path to gitleaks (optional; required when
 #                  CONTENT_FIREWALL_REQUIRE_GITLEAKS=1)
+#   CF_UPSTREAM_URL  the upstream repository (optional). Commits already on
+#                  its main branch are public there, so they are not scanned;
+#                  if it cannot be fetched, every commit is scanned.
 #
 # pull_request_target: scans the commits the pull request adds to its base,
 #   its branch name, title and body. The head is fetched as data only; nothing
 #   from it is executed (this script and scan.sh come from the base).
 # push: scans the branch name and, on the default branch, the pushed range;
 #   on any other branch, every commit the default branch does not have.
+# Either way, commits already on the upstream main branch are skipped.
 set -u
 
 here="$(cd "$(dirname "$0")" && pwd)" || exit 1
@@ -26,6 +30,16 @@ trap 'rm -rf "$TMP"' EXIT
 SHA_RE='^[0-9a-f]{40}$'
 ZERO_RE='^0+$'
 jqr() { jq -r "$1" "$ev" 2> /dev/null || die "cannot read the event payload."; }
+
+# Commits already on the upstream main branch are public upstream: exclude them.
+upstream_not() {
+  [ -n "${CF_UPSTREAM_URL:-}" ] || return 0
+  if git fetch -q --no-tags "$CF_UPSTREAM_URL" "+refs/heads/main:refs/content-firewall/upstream" > /dev/null 2>&1; then
+    printf ' ^refs/content-firewall/upstream'
+  else
+    printf '::warning::content-firewall: upstream not fetched; every commit is scanned.\n' >&2
+  fi
+}
 
 args=(--deny "${CF_DENY_FILE:-}")
 [ -z "${CF_GITLEAKS:-}" ] || args+=(--gitleaks "$CF_GITLEAKS")
@@ -47,7 +61,7 @@ case "${GITHUB_EVENT_NAME:-}" in
         || die "the pull request head moved; the run for the new head decides."
     fi
     git cat-file -e "${base}^{commit}" 2> /dev/null || die "base commit not in history."
-    args+=(--range "${base}..${head}" --ref "$head_ref"
+    args+=(--range "${head} ^${base}$(upstream_not)" --ref "$head_ref"
       --text "pull request title" "$TMP/title" --text "pull request body" "$TMP/body")
     ;;
   push)
@@ -72,13 +86,13 @@ case "${GITHUB_EVENT_NAME:-}" in
         die "no previous head of the default branch."
       fi
       git cat-file -e "${before}^{commit}" 2> /dev/null || die "previous head not in history (history rewritten?)."
-      range="${before}..${after}"
+      range="${after} ^${before}"
     else
       git rev-parse -q --verify "refs/remotes/origin/${default}^{commit}" > /dev/null \
         || die "default branch not fetched."
-      range="${after} --not refs/remotes/origin/${default}"
+      range="${after} ^refs/remotes/origin/${default}"
     fi
-    args+=(--range "$range" --ref "$branch")
+    args+=(--range "${range}$(upstream_not)" --ref "$branch")
     ;;
   *) die "unsupported event." ;;
 esac

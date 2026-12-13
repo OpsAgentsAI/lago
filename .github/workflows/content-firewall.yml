@@ -74,6 +74,8 @@ jobs:
           CF_DENY_FILE: ${{ runner.temp }}/content-firewall/deny-terms.txt
           CF_GITLEAKS: ${{ runner.temp }}/bin/gitleaks
           CONTENT_FIREWALL_REQUIRE_GITLEAKS: '1'
+          # Commits already on upstream main are public there: not rescanned.
+          CF_UPSTREAM_URL: https://github.com/getlago/lago.git
         run: bash .github/content-firewall/ci-run.sh
 
       - name: Remove the deny-list
