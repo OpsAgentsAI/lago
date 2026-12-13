@@ -13,14 +13,20 @@ here="$(cd "$(dirname "$0")" && pwd)" || exit 1
 SCAN="$here/scan.sh"
 CIRUN="$here/ci-run.sh"
 FETCH="$here/fetch-deny-list.sh"
-REAL="" PROBES=""
+REAL="" PROBES="" WORKFLOW=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --real) REAL="$2"; shift 2 ;;
     --probes) PROBES="$2"; shift 2 ;;
-    *) echo "usage: selftest.sh [--real DENY_FILE --probes PROBE_FILE]" >&2; exit 2 ;;
+    --workflow) WORKFLOW="$2"; shift 2 ;;
+    *) echo "usage: selftest.sh [--workflow FILE] [--real DENY_FILE --probes PROBE_FILE]" >&2; exit 2 ;;
   esac
 done
+# The workflow whose scanner-selection block is tested (default: the one in the
+# repository the self-test runs from).
+if [ -z "$WORKFLOW" ]; then
+  top="$(git rev-parse --show-toplevel 2> /dev/null)" && WORKFLOW="$top/.github/workflows/content-firewall.yml"
+fi
 
 T="$(mktemp -d)" || exit 1
 trap 'rm -rf "$T"' EXIT
@@ -61,6 +67,9 @@ run_scan() {
 expect_out() { # <name> <fixed string the output must contain>
   if printf '%s' "$LAST_OUT" | grep -qF -- "$2"; then ok "$1"; else bad "$1 (missing: $2)"; fi
 }
+expect_no() { # <name> <extended regex the output must NOT match>
+  if printf '%s' "$LAST_OUT" | grep -qE -- "$2"; then bad "$1 (output matched: $2)"; else ok "$1"; fi
+}
 branch_from_base() { git -C "$R" checkout -q -B "$1" "$BASE"; }
 
 # 1 clean commit passes
@@ -93,13 +102,24 @@ expect_out "content hit in that file withholds the path" "(name withheld):1"
 
 # 6 term in the branch name
 run_scan 1 "term in a branch name blocks" --deny "$T/deny" --ref "feature/${TERM_B}_x9"
+expect_out "branch-name hit says only that the branch name matched" "match in branch name"
+expect_no "branch-name hit carries no number" 'branch name[^A-Za-z]*[0-9]'
 
 # 7 term in pull request text, case-insensitive, with the line number
 printf 'Title ok\n' > "$T/title"
 printf 'Summary\n\nMentions %s.\n' "$(printf '%s' "$TERM_A" | tr '[:lower:]' '[:upper:]')" > "$T/body"
 run_scan 1 "term in a PR body blocks (case-insensitive)" --deny "$T/deny" \
   --text "pull request title" "$T/title" --text "pull request body" "$T/body"
-expect_out "PR-body hit names its line" "pull request body:3"
+expect_out "PR-body hit says only that the body matched" "match in pull request body"
+expect_no "PR-body hit carries no line number" 'pull request body[^A-Za-z]*[0-9]'
+expect_no "PR-body hit does not say which scanner matched" '(deny-list|secret-shaped string|gitleaks).*pull request body'
+# two hits on different lines give the same output as one hit (no count, no line)
+printf 'Summary\n%s\n\n%s again\n' "$TERM_A" "$TERM_A" > "$T/body2"
+run_scan 1 "PR body with two hits blocks" --deny "$T/deny" --text "pull request body" "$T/body2"
+two="$LAST_OUT"
+run_scan 1 "PR body with one hit blocks" --deny "$T/deny" --text "pull request body" "$T/body"
+if [ "$two" = "$LAST_OUT" ]; then ok "PR-body output does not depend on the number or place of hits"
+else bad "PR-body output depends on the number or place of hits"; fi
 run_scan 0 "clean PR text passes" --deny "$T/deny" --text "pull request title" "$T/title"
 
 # 8 content that only a merge commit introduces
@@ -149,6 +169,7 @@ printf 'acme(\n' > "$T/inv1"
 run_scan 1 "invalid regex 'acme(' blocks" --deny "$T/inv1" --text t "$T/title"
 printf 'ok\n[z-a]\n' > "$T/inv2"
 run_scan 1 "invalid range '[z-a]' blocks" --deny "$T/inv2" --text t "$T/title"
+expect_no "invalid-regex report does not number the entry" '#[0-9]'
 printf '%s\r\n' "$TERM_A" > "$T/crlf"
 run_scan 1 "CRLF deny-list blocks" --deny "$T/crlf" --text t "$T/title"
 printf '%s\n\000x\n' "$TERM_A" > "$T/nul"
@@ -177,6 +198,9 @@ out="$(env -u DENY_LIST_REPO -u DENY_LIST_DEPLOY_KEY bash "$FETCH" "$T/fetched" 
 if [ "$rc" -eq 1 ] && [ ! -s "$T/fetched" ]; then ok "fetch without secrets blocks (rc=$rc)"; else bad "fetch without secrets (rc=$rc)"; fi
 out="$(DENY_LIST_REPO='bad name' DENY_LIST_DEPLOY_KEY=x bash "$FETCH" "$T/fetched" 2>&1)"; rc=$?
 if [ "$rc" -eq 1 ]; then ok "fetch with a malformed repo blocks (rc=$rc)"; else bad "fetch with a malformed repo (rc=$rc)"; fi
+# the fetch logs nothing derived from the list: no entry count
+if grep -nE 'grep -c|wc -l|entries' "$FETCH" > /dev/null; then bad "fetch prints no count of list entries"
+else ok "fetch prints no count of list entries"; fi
 
 # 24-28 the event wrapper
 git -C "$R" update-ref refs/remotes/origin/main "$BASE"
@@ -195,10 +219,29 @@ ci 0 "push of a clean branch passes" push \
 ci 1 "push of a branch carrying a term blocks" push \
   "{\"ref\":\"refs/heads/added\",\"before\":\"0000000000000000000000000000000000000000\",\"after\":\"$ADDED\",\"deleted\":false,\"repository\":{\"default_branch\":\"main\"}}"
 ci 0 "pull request with clean commits and text passes" pull_request_target \
-  "{\"pull_request\":{\"number\":1,\"title\":\"Fix\",\"body\":\"Generic fix.\",\"head\":{\"sha\":\"$CLEAN\",\"ref\":\"clean\"},\"base\":{\"sha\":\"$BASE\"}}}"
+  "{\"pull_request\":{\"number\":1,\"author_association\":\"COLLABORATOR\",\"title\":\"Fix\",\"body\":\"Generic fix.\",\"head\":{\"sha\":\"$CLEAN\",\"ref\":\"clean\"},\"base\":{\"sha\":\"$BASE\"}}}"
 ci 1 "pull request with a term in its body blocks" pull_request_target \
-  "{\"pull_request\":{\"number\":1,\"title\":\"Fix\",\"body\":\"line one\\nsee $TERM_A\",\"head\":{\"sha\":\"$CLEAN\",\"ref\":\"clean\"},\"base\":{\"sha\":\"$BASE\"}}}"
-expect_out "pull request body hit names its line" "pull request body:2"
+  "{\"pull_request\":{\"number\":1,\"author_association\":\"COLLABORATOR\",\"title\":\"Fix\",\"body\":\"line one\\nsee $TERM_A\",\"head\":{\"sha\":\"$CLEAN\",\"ref\":\"clean\"},\"base\":{\"sha\":\"$BASE\"}}}"
+expect_out "pull request body hit names only the body" "match in pull request body"
+expect_no "pull request body hit carries no line number" 'pull request body[^A-Za-z]*[0-9]'
+# outside authors: no content-dependent deny result at all (no probing the list)
+PR_OUT() { # <association> <body>
+  printf '{"pull_request":{"number":1,%s"title":"Fix","body":"%s","head":{"sha":"%s","ref":"clean"},"base":{"sha":"%s"}}}' \
+    "$1" "$2" "$CLEAN" "$BASE"
+}
+ci 1 "outside author, body carries a term: blocked" pull_request_target "$(PR_OUT '"author_association":"NONE",' "see $TERM_A")"
+o1="$LAST_OUT"
+expect_no "outside author: no location in the output" 'pull request body|branch name|match in'
+ci 1 "outside author, clean body: blocked the same way" pull_request_target "$(PR_OUT '"author_association":"NONE",' "Generic fix.")"
+if [ "$o1" = "$LAST_OUT" ]; then ok "outside author: output does not depend on the content"
+else bad "outside author: output depends on the content"; fi
+ci 1 "first-time contributor: blocked" pull_request_target "$(PR_OUT '"author_association":"FIRST_TIME_CONTRIBUTOR",' "Generic fix.")"
+ci 1 "no author association: blocked (fail closed)" pull_request_target "$(PR_OUT '' "Generic fix.")"
+LAST_OUT="$(cd "$R" && GITHUB_EVENT_NAME=pull_request_target GITHUB_EVENT_PATH="$T/event.json" CF_DENY_FILE="" bash "$CIRUN" 2>&1)"
+if [ "$LAST_OUT" = "$o1" ]; then ok "outside author: blocked before the deny-list is read"
+else bad "outside author: the result needed the deny-list"; fi
+ci 0 "member author with clean text passes" pull_request_target "$(PR_OUT '"author_association":"MEMBER",' "Generic fix.")"
+ci 0 "owner author with clean text passes" pull_request_target "$(PR_OUT '"author_association":"OWNER",' "Generic fix.")"
 ci 1 "unsupported event blocks" workflow_dispatch "{}"
 # commits already public upstream are skipped; without the upstream they block
 U="$T/upstream.git"
@@ -207,6 +250,49 @@ git -C "$R" push -q "$U" "added:refs/heads/main" > /dev/null 2>&1
 SYNC="{\"ref\":\"refs/heads/sync\",\"before\":\"0000000000000000000000000000000000000000\",\"after\":\"$ADDED\",\"deleted\":false,\"repository\":{\"default_branch\":\"main\"}}"
 CF_UPSTREAM_URL="$U" ci 0 "push of commits already on upstream main passes" push "$SYNC"
 CF_UPSTREAM_URL="$T/missing.git" ci 1 "unreachable upstream: every commit is scanned" push "$SYNC"
+
+# On push the scanner comes from the default branch, not from the pushed
+# commit: a branch that edits scan.sh to exit 0 is scanned by main's copy.
+# Runs the workflow's own select-scanner block (between its markers).
+sel_block=""
+if [ -n "$WORKFLOW" ] && [ -r "$WORKFLOW" ]; then
+  sel_block="$(sed -n '/# >>> select-scanner/,/# <<< select-scanner/p' "$WORKFLOW" | sed 's/^ *//')"
+fi
+if [ -z "$sel_block" ]; then
+  bad "workflow select-scanner block found (workflow: ${WORKFLOW:-none})"
+else
+  ok "workflow select-scanner block found"
+  R2="$T/r2"
+  git init -q -b main "$R2"
+  g2() { git -C "$R2" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false "$@"; }
+  mkdir -p "$R2/.github/content-firewall"
+  echo 'echo TRUSTED-COPY' > "$R2/.github/content-firewall/ci-run.sh"
+  g2 add .github && g2 commit -q -m trusted
+  git -C "$R2" update-ref refs/remotes/origin/main HEAD
+  g2 checkout -q -b tampered
+  echo 'echo PUSHED-COPY; exit 0' > "$R2/.github/content-firewall/ci-run.sh"
+  g2 commit -q -am tampered
+  select_run() { # <event> <origin/main has the scanner: yes|no>
+    rm -rf "$T/rt" && mkdir -p "$T/rt" && : > "$T/genv"
+    printf '{"repository":{"default_branch":"main"}}' > "$T/ev2.json"
+    if [ "$2" = no ]; then git -C "$R2" update-ref refs/remotes/origin/main "$(git -C "$R2" rev-list --max-parents=0 HEAD)"
+      git -C "$R2" update-ref -d refs/remotes/origin/main; fi
+    (cd "$R2" && GITHUB_EVENT_NAME="$1" GITHUB_EVENT_PATH="$T/ev2.json" RUNNER_TEMP="$T/rt" GITHUB_ENV="$T/genv" \
+      bash -euo pipefail -c "$sel_block") > "$T/sel.out" 2>&1 || return 1
+    d="$(sed -n 's/^CF_DIR=//p' "$T/genv")"
+    [ -n "$d" ] && cat "$d/ci-run.sh"
+  }
+  got="$(select_run push yes)"
+  if [ "$got" = "echo TRUSTED-COPY" ]; then ok "push: the scanner comes from the default branch, not the pushed commit"
+  else bad "push: the pushed (tampered) scanner was selected"; fi
+  got="$(select_run pull_request_target yes)"
+  if [ "$got" = "echo PUSHED-COPY; exit 0" ]; then ok "pull_request_target: the scanner is the checked-out base"
+  else bad "pull_request_target: unexpected scanner"; fi
+  got="$(select_run push no)"
+  if [ "$got" = "echo PUSHED-COPY; exit 0" ] && grep -q 'bootstrap' "$T/sel.out"; then
+    ok "push before the scanner is on the default branch: pushed copy, with a bootstrap warning"
+  else bad "push before the scanner is on the default branch"; fi
+fi
 
 # Optional: the real list and its probes (printed by number only)
 if [ -n "$REAL" ]; then

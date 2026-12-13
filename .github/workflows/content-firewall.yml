@@ -9,13 +9,22 @@ name: content-firewall
 # private repository with a read-only deploy key held in repository secrets
 # (see .github/content-firewall/README.md). Without those secrets, or when the
 # list cannot be read, the job fails: it never passes unchecked. Neither the
-# list nor a matched text is ever printed; the log names only commit, file
-# and line.
+# list, a count of its entries, nor a matched text is ever printed; a commit
+# hit is located by commit, file and line, a branch name or pull request text
+# hit only by which field matched.
 #
 # Pull requests use pull_request_target so the check always runs the
 # workflow and scanner from the base branch: a pull request cannot edit
 # them to switch the check off. The pull request head is fetched as data and
 # never executed. `edited` re-runs the check when the title or body changes.
+# A pull request from an outside author (not owner, member or collaborator)
+# is blocked without reading the list, so the check cannot be used to probe it.
+#
+# On push, the scanner scripts are taken from the default branch, not from the
+# pushed commit, so editing scan.sh on a branch does not change the result.
+# Limit: on push GitHub runs THIS file as it is in the pushed commit, so a
+# writer who edits this workflow (or adds one with a job of the same name) can
+# still produce a passing check. See README.md, "What this does not stop".
 
 on:
   push:
@@ -46,6 +55,26 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Select the scanner (default branch on push, base on pull requests)
+        run: |
+          # >>> select-scanner (run by selftest.sh; keep the markers)
+          dest="$RUNNER_TEMP/cf-scanner"
+          rm -rf "$dest" && mkdir -p "$dest"
+          src=HEAD
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            default="$(jq -r '.repository.default_branch // empty' "$GITHUB_EVENT_PATH")"
+            if [ -n "$default" ] && git cat-file -e "refs/remotes/origin/${default}:.github/content-firewall/ci-run.sh" 2> /dev/null; then
+              src="refs/remotes/origin/${default}"
+              echo "content-firewall: scanner taken from the default branch."
+            else
+              echo "::warning::content-firewall: the default branch has no scanner yet; the pushed copy runs (bootstrap)."
+            fi
+          fi
+          git archive "$src" .github/content-firewall | tar -x -C "$dest"
+          test -f "$dest/.github/content-firewall/ci-run.sh"
+          echo "CF_DIR=$dest/.github/content-firewall" >> "$GITHUB_ENV"
+          # <<< select-scanner
+
       - name: Install gitleaks (pinned release, sha256 verified)
         run: |
           set -euo pipefail
@@ -60,14 +89,16 @@ jobs:
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
 
       - name: Self-test the scanner (synthetic deny-list)
-        run: bash .github/content-firewall/selftest.sh
+        run: bash "$CF_DIR/selftest.sh" --workflow .github/workflows/content-firewall.yml
 
       - name: Fetch the private deny-list (fails closed)
+        # Not for an outside author's pull request: ci-run.sh blocks it unread.
+        if: github.event_name != 'pull_request_target' || contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)
         env:
           DENY_LIST_REPO: ${{ secrets.DENY_LIST_REPO }}
           DENY_LIST_DEPLOY_KEY: ${{ secrets.DENY_LIST_DEPLOY_KEY }}
           DENY_LIST_PATH: ${{ secrets.DENY_LIST_PATH }}
-        run: bash .github/content-firewall/fetch-deny-list.sh "$RUNNER_TEMP/content-firewall/deny-terms.txt"
+        run: bash "$CF_DIR/fetch-deny-list.sh" "$RUNNER_TEMP/content-firewall/deny-terms.txt"
 
       - name: Scan
         env:
@@ -76,8 +107,8 @@ jobs:
           CONTENT_FIREWALL_REQUIRE_GITLEAKS: '1'
           # Commits already on upstream main are public there: not rescanned.
           CF_UPSTREAM_URL: https://github.com/getlago/lago.git
-        run: bash .github/content-firewall/ci-run.sh
+        run: bash "$CF_DIR/ci-run.sh"
 
       - name: Remove the deny-list
         if: always()
-        run: rm -rf "$RUNNER_TEMP/content-firewall"
+        run: rm -rf "$RUNNER_TEMP/content-firewall" "$RUNNER_TEMP/cf-scanner"

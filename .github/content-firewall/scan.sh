@@ -20,8 +20,11 @@
 #               and the texts. Required when CONTENT_FIREWALL_REQUIRE_GITLEAKS=1.
 #
 # Exit 0: clean. Exit 1: a match, or any error at all (fails closed).
-# The report says WHERE a match is (commit, file, line). It never prints the
-# matched text, a deny-list term, or a file name or branch name that matches.
+# The report says WHERE a match is in a commit (commit, file, line). For a
+# branch name or a --text (pull request title, body) it says only which one
+# matched: no line, no count, no scanner name, so repeated edits of a pull
+# request cannot probe the list line by line. It never prints the matched
+# text, a deny-list term, a count of terms, or a file name that matches.
 set -u
 umask 077
 
@@ -63,11 +66,9 @@ rc=$?
 
 # grep exits 2 on an invalid regex and then reports no match, which would turn
 # the whole check off. Validate each term on its own.
-n=0
 while IFS= read -r term || [ -n "$term" ]; do
-  n=$((n + 1))
   printf 'x\n' | grep -iE -e "$term" >/dev/null 2>&1
-  [ $? -le 1 ] || die "invalid regex in the deny-list (active term #$n)."
+  [ $? -le 1 ] || die "the deny-list holds an invalid regex."
 done < "$TMP/terms"
 
 # ---- build the corpus: one public line per row, with its location alongside ----
@@ -133,14 +134,19 @@ fi
 
 # ---- report helpers ----
 fail=0
-# A location may itself carry a term (a file or branch name); then it is withheld.
-say_loc() { # $1 commit $2 path/kind $3 line
+: > "$TMP/report"
+# emit <commit> <path/kind> <line> <scanner>: one report line into $TMP/report.
+# A commit hit is located as commit:file:line (a file name that itself carries
+# a term is withheld). A branch name or text hit (commit "-") names only the
+# field: same line for one hit or many, on any line, from any scanner.
+emit() {
   local where="$2"
+  if [ "$1" = "-" ]; then
+    printf 'content-firewall: match in %s\n' "$2" >> "$TMP/report"
+    return
+  fi
   if printf '%s\n' "$2" | grep -qiEf "$TMP/terms" 2> /dev/null; then where="(name withheld)"; fi
-  case "$2" in
-    "branch name") printf 'branch name #%s' "$3" ;;
-    *) if [ "$1" = "-" ]; then printf '%s:%s' "$where" "$3"; else printf '%s:%s:%s' "$1" "$where" "$3"; fi ;;
-  esac
+  printf 'content-firewall: %s match in %s:%s:%s\n' "$4" "$1" "$where" "$3" >> "$TMP/report"
 }
 
 # report <what> <grep args...>: run grep -n over the corpus, report each hit row.
@@ -157,7 +163,7 @@ report() {
   fail=1
   cut -d: -f1 "$TMP/hits" | sort -n | uniq | while IFS= read -r row; do
     IFS="$(printf '\t')" read -r c p l < <(sed -n "${row}p" "$TMP/loc")
-    printf 'content-firewall: %s match in %s\n' "$what" "$(say_loc "$c" "$p" "$l")"
+    emit "$c" "$p" "$l" "$what"
   done
 }
 
@@ -179,7 +185,7 @@ if [ -n "$GITLEAKS" ]; then
       [ -n "$c" ] || continue
       [ -z "$2" ] || p="$2"
       fail=1
-      printf 'content-firewall: gitleaks (%s) match in %s\n' "$rule" "$(say_loc "$c" "$p" "$l")"
+      emit "$c" "$p" "$l" "gitleaks ($rule)"
     done < "$TMP/gl.tsv"
   }
   if [ -n "$RANGE" ] && [ -s "$TMP/commits" ]; then
@@ -208,8 +214,9 @@ fi
 ncommits=0
 [ -f "$TMP/commits" ] && ncommits="$(wc -l < "$TMP/commits" | tr -d ' ')"
 if [ "$fail" -ne 0 ]; then
+  LC_ALL=C awk '!seen[$0]++' "$TMP/report"
   printf 'content-firewall: BLOCKED. Remove the content (rewrite the commits, rename the branch or edit the pull request text). Do not bypass.\n'
   exit 1
 fi
-printf 'content-firewall: clean (%s commit(s), %s public line(s) scanned).\n' "$ncommits" "$(wc -l < "$TMP/corpus" | tr -d ' ')"
+printf 'content-firewall: clean (%s commit(s) scanned).\n' "$ncommits"
 exit 0

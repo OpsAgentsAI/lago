@@ -13,6 +13,10 @@
 # pull_request_target: scans the commits the pull request adds to its base,
 #   its branch name, title and body. The head is fetched as data only; nothing
 #   from it is executed (this script and scan.sh come from the base).
+#   A pull request whose author is not an owner, member or collaborator is
+#   blocked before the deny-list is read, with the same output whatever it
+#   carries: an outsider cannot use the check to probe the list. A maintainer
+#   carries such a change on a fork branch instead.
 # push: scans the branch name and, on the default branch, the pushed range;
 #   on any other branch, every commit the default branch does not have.
 # Either way, commits already on the upstream main branch are skipped.
@@ -46,6 +50,14 @@ args=(--deny "${CF_DENY_FILE:-}")
 
 case "${GITHUB_EVENT_NAME:-}" in
   pull_request_target | pull_request)
+    assoc="$(jqr '.pull_request.author_association // empty')"
+    case "$assoc" in
+      OWNER | MEMBER | COLLABORATOR) ;;
+      *)
+        printf '::error::content-firewall: pull requests from outside authors are not scanned. A maintainer carries the change on a fork branch. Blocked.\n'
+        exit 1
+        ;;
+    esac
     number="$(jqr '.pull_request.number // empty')"
     base="$(jqr '.pull_request.base.sha // empty')"
     head="$(jqr '.pull_request.head.sha // empty')"

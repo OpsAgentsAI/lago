@@ -39,5 +39,5 @@ git -C "$work/repo" cat-file -e "FETCH_HEAD:$path" 2> /dev/null \
 mkdir -p "$(dirname "$out")" || die "cannot create the output directory"
 git -C "$work/repo" show "FETCH_HEAD:$path" > "$out" 2> /dev/null || die "cannot read the list"
 [ -s "$out" ] || die "the list is empty"
-printf 'content-firewall: deny-list fetched (%s active entries).\n' \
-  "$(LC_ALL=C grep -cvE '^[[:space:]]*(#|$)' "$out")"
+# Nothing derived from the list is logged (no size, no count).
+printf 'content-firewall: deny-list fetched.\n'
