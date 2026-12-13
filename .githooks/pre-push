@@ -4,7 +4,7 @@
 # unreadable range or a failing scanner blocks the push.
 #
 # The deny-list is NOT stored in this (public) repository. Point
-# OPSAGENTS_DENY_FILE at a private copy outside any checkout of this repo.
+# FORK_DENY_FILE at a private copy outside any checkout of this repo.
 # Install and limits: see CONTRIBUTING-FORK.md.
 #
 # Scanned for every pushed ref: the local and remote ref names, the added lines,
@@ -13,10 +13,16 @@
 # text of annotated tags.
 set -u
 
+REMOTE_NAME="${1:-}" REMOTE_URL="${2:-}"
+
 die() { printf 'pre-push FIREWALL: %s Push blocked (fail closed).\n' "$*" >&2; exit 1; }
 
-DENY_FILE="${OPSAGENTS_DENY_FILE:-$HOME/.config/lago-fork/deny-terms.txt}"
-[ -r "$DENY_FILE" ] || die "deny-list not readable ($DENY_FILE). Set OPSAGENTS_DENY_FILE."
+DENY_FILE="${FORK_DENY_FILE:-$HOME/.config/lago-fork/deny-terms.txt}"
+[ -r "$DENY_FILE" ] || die "deny-list not readable ($DENY_FILE). Set FORK_DENY_FILE."
+# A CRLF list matches nothing ("term\r"), so every push would pass. Reject any CR.
+if LC_ALL=C grep -q "$(printf '\r')" "$DENY_FILE"; then
+  die "deny-list contains a carriage return (CRLF line endings): convert it to LF."
+fi
 ROOT="$(git rev-parse --show-toplevel)" || die "not in a git work tree."
 DENY_REAL="$(cd "$(dirname "$DENY_FILE")" && pwd -P)/$(basename "$DENY_FILE")"
 case "$DENY_REAL" in "$ROOT"/*) die "deny-list lives inside this repo ($DENY_REAL); it would leak. Move it out.";; esac
@@ -66,11 +72,25 @@ tag_text() {
   done
 }
 
+# The destination remote's own remote-tracking refs: only commits that remote already has
+# may be skipped. A commit fetched from ANOTHER (private) remote is still scanned.
+# If the destination cannot be matched to a configured remote, nothing is skipped.
+DEST=""
+if [ -n "$REMOTE_NAME" ] && git remote | grep -Fxq -- "$REMOTE_NAME"; then
+  DEST="$REMOTE_NAME"
+else
+  for r in $(git remote); do
+    u="$(git remote get-url "$r" 2>/dev/null)"
+    if [ -n "$u" ] && { [ "$u" = "$REMOTE_NAME" ] || [ "$u" = "$REMOTE_URL" ]; }; then DEST="$r"; break; fi
+  done
+fi
+
 scan_ref() { # $1 local ref, $2 local sha, $3 remote ref, $4 remote sha
   local lref="$1" lsha="$2" rref="$3" rsha="$4" corpus="$TMP/corpus"
   local -a range
   if [[ "$rsha" =~ $ZERO_RE ]]; then
-    range=("$lsha" --not --remotes) # new ref: everything not already on a remote
+    # new ref: everything the destination remote does not already have
+    if [ -n "$DEST" ]; then range=("$lsha" --not "--remotes=$DEST"); else range=("$lsha"); fi
   else
     range=("$rsha..$lsha")
   fi

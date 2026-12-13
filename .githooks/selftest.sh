@@ -27,17 +27,22 @@ git config user.email t@example.invalid; git config user.name tester
 git config core.hooksPath "$T/work/.git/hooks"
 git config tag.gpgSign false; git config commit.gpgSign false
 git remote add origin "$T/remote.git"
+git init -q --bare "$T/private.git"
+git remote add private "$T/private.git"
 mkdir -p .git/hooks && cp "$HOOK" .git/hooks/pre-push
 printf 'base\n' > a.txt; git add a.txt; git commit -qm base
 git push -q --no-verify origin HEAD:refs/heads/main 2>/dev/null
 printf 'forbidden-example-term\n' > "$T/deny.txt"
-export OPSAGENTS_DENY_FILE="$T/deny.txt"
+export FORK_DENY_FILE="$T/deny.txt"
 rc=0 total=0
 
 # expect <name> <0 pass | 1 block> <refspec> [grep pattern the error must carry]
 expect() {
   total=$((total + 1))
   git push origin "$3" >/dev/null 2>"$T/err"; got=$?; [ "$got" -ne 0 ] && got=1
+  # A probe that got through leaves its ref on the remote; drop it so later probes are not
+  # rejected as non-fast-forward (which would read as "blocked").
+  case "$3" in *:refs/*) git push -q --no-verify origin ":${3#*:}" 2>/dev/null || true ;; esac
   if [ "$got" = "$2" ] && { [ -z "${4:-}" ] || grep -q -- "$4" "$T/err"; }; then
     echo "PASS $1 (exit $got)"
   else
@@ -88,21 +93,41 @@ reset_main
 
 # 8. A missing deny-list blocks (fail closed).
 printf 'clean again\n' > e.txt; git add e.txt; git commit -qm clean2
-OPSAGENTS_DENY_FILE="$T/missing.txt" expect "missing deny-list blocked (fail closed)" 1 HEAD:refs/heads/t "not readable"
+FORK_DENY_FILE="$T/missing.txt" expect "missing deny-list blocked (fail closed)" 1 HEAD:refs/heads/t "not readable"
 
 # 9. One invalid regex line blocks every push, even a push carrying a listed term
 #    that the valid lines would otherwise miss (grep exit 2 is never "no hits").
 printf 'forbidden-example-term\nacme(\n' > "$T/bad.txt"
-OPSAGENTS_DENY_FILE="$T/bad.txt" expect "invalid regex line blocks (clean push)" 1 HEAD:refs/heads/t "invalid regex"
+FORK_DENY_FILE="$T/bad.txt" expect "invalid regex line blocks (clean push)" 1 HEAD:refs/heads/t "invalid regex"
 printf '[z-a\n' > "$T/bad2.txt"
-OPSAGENTS_DENY_FILE="$T/bad2.txt" expect "invalid range regex blocks" 1 HEAD:refs/heads/t "invalid regex"
+FORK_DENY_FILE="$T/bad2.txt" expect "invalid range regex blocks" 1 HEAD:refs/heads/t "invalid regex"
 reset_main
+
+# 9b. A deny-list saved with CRLF line endings matches nothing; it must block.
+printf 'forbidden-example-term\r\n' > "$T/crlf.txt"
+printf 'x forbidden-example-term x\n' > f.txt; git add f.txt; git commit -qm crlf
+FORK_DENY_FILE="$T/crlf.txt" expect "CRLF deny-list blocks" 1 HEAD:refs/heads/t "carriage return"
+reset_main
+
+# 9c. A commit already present on ANOTHER remote is still scanned when pushed here.
+git checkout -q -b fromprivate; printf 'x forbidden-example-term x\n' > h.txt; git add h.txt
+git commit -qm "from the private remote"
+git push -q --no-verify private HEAD:refs/heads/fromprivate 2>/dev/null
+git fetch -q private
+expect "commit fetched from another remote still scanned" 1 HEAD:refs/heads/t "deny-list match"
+git checkout -q main; git branch -q -D fromprivate; reset_main
+
+# 9d. A commit the destination already has is not rescanned (incremental pushes stay cheap).
+printf 'neutral again\n' > i.txt; git add i.txt; git commit -qm neutral2
+git push -q --no-verify origin HEAD:refs/heads/seen 2>/dev/null
+expect "commit the destination already has is skipped" 0 HEAD:refs/heads/seen2
+cleanup_remote :refs/heads/seen :refs/heads/seen2; reset_main
 
 # 10. Optional: the real deny-list.
 if [ -n "$REAL" ]; then
   [ -r "$REAL" ] || { echo "FAIL real deny-list not readable: $REAL"; exit 1; }
-  printf 'a generic, clean change for the real list\n' > g.txt; git add g.txt; git commit -qm "Fix a typo in the docs"
-  OPSAGENTS_DENY_FILE="$REAL" expect "real list: clean push passes" 0 HEAD:refs/heads/fix-docs-typo
+  printf 'a generic, clean change for the real list; owner OpsAgentsAI\n' > g.txt; git add g.txt; git commit -qm "Fix a typo in the docs"
+  FORK_DENY_FILE="$REAL" expect "real list: clean push passes" 0 HEAD:refs/heads/fix-docs-typo
   cleanup_remote :refs/heads/fix-docs-typo; reset_main
   if [ -n "$PROBES" ]; then
     [ -r "$PROBES" ] || { echo "FAIL probe file not readable: $PROBES"; exit 1; }
@@ -111,7 +136,7 @@ if [ -n "$REAL" ]; then
       case "$probe" in ''|'#'*) continue ;; esac
       i=$((i + 1))
       printf 'value: %s\n' "$probe" > p.txt; git add p.txt; git commit -qm probe
-      OPSAGENTS_DENY_FILE="$REAL" expect "real list: probe #$i blocked" 1 HEAD:refs/heads/t "deny-list match"
+      FORK_DENY_FILE="$REAL" expect "real list: probe #$i blocked" 1 HEAD:refs/heads/t "deny-list match"
       reset_main
     done < "$PROBES"
     [ "$i" -gt 0 ] || { echo "FAIL probe file has no probes"; rc=1; }

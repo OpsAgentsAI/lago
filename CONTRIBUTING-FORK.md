@@ -82,7 +82,7 @@ Git does not run hooks from a cloned repository by itself. Until you set
 
 ```sh
 git config core.hooksPath .githooks
-export OPSAGENTS_DENY_FILE=/path/to/private/deny-terms.txt   # outside this clone
+export FORK_DENY_FILE=/path/to/private/deny-terms.txt   # outside this clone
 git config --get core.hooksPath   # must print .githooks
 ```
 
@@ -93,7 +93,8 @@ For every ref being pushed:
 - the local and remote ref names (branch and tag names);
 - the added lines and file names of every pushed commit, merge commits included (a merge
   is diffed against its first parent, so content that only a merge introduces is seen);
-- the author, committer and message of every pushed commit;
+- the author, committer and message of every pushed commit (only commits the destination
+  remote lacks are skipped; a commit that came from a different remote is still scanned);
 - the full text of annotated tags (message and tagger).
 
 Against the deny-list (one extended regex per line, case-insensitive) and against a
@@ -101,7 +102,8 @@ built-in secret regex set, plus `gitleaks` when it is installed.
 
 ### Fails closed
 
-The push is blocked when the deny-list is missing, empty or inside this clone, when any
+The push is blocked when the deny-list is missing, empty or inside this clone, when the
+deny-list contains a carriage return (CRLF), when any
 deny-list line is not a valid regex (one bad line would otherwise switch the whole
 firewall off, so the hook names the line number and refuses), and when any scan step
 fails.
