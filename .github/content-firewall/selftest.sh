@@ -116,6 +116,17 @@ branch_from_base hdr
 printf '++ b/%s\n' "$TERM_A" > "$R/h.txt"; gitc add h.txt; gitc commit -q -m "hdr"
 run_scan 1 "added line shaped like a '+++' header blocks" --deny "$T/deny" --range "$BASE..HEAD"
 
+# 9b content git treats as binary is still scanned: a NUL byte, or a '-diff'
+# attribute set by the pushed commit itself
+branch_from_base binary
+printf 'head\000 %s tail\n' "$TERM_A" > "$R/blob.dat"; gitc add blob.dat; gitc commit -q -m "blob"
+run_scan 1 "term in a file with a NUL byte blocks" --deny "$T/deny" --range "$BASE..HEAD"
+branch_from_base attr
+printf '* -diff\n' > "$R/.gitattributes"; printf 'see %s\n' "$TERM_A" > "$R/plain.txt"
+gitc add .gitattributes plain.txt; gitc commit -q -m "attrs"
+run_scan 1 "term in a file marked '-diff' blocks" --deny "$T/deny" --range "$BASE..HEAD"
+expect_out "'-diff' file hit names file:line" "plain.txt:1"
+
 # 10 secret-shaped string (built at run time)
 branch_from_base secret
 key="AKIA""QWERTYUIOPASDFGH"

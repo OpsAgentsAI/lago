@@ -119,8 +119,11 @@ if [ -n "$RANGE" ]; then
         --format= --name-only -z "$c" > "$TMP/names" 2> /dev/null || die "cannot read the file names of commit $short."
     tr '\000' '\n' < "$TMP/names" | awk -v c="$short" -v corpus="$TMP/corpus" -v loc="$TMP/loc" \
       'NF { print >> corpus; printf "%s\tfile name\t%d\n", c, NR >> loc }' || die "cannot record file names."
-    git -c core.quotePath=false show --no-color --no-ext-diff --no-textconv --diff-merges=first-parent \
-        -U0 --format= "$c" > "$TMP/patch" 2> /dev/null || die "cannot read the patch of commit $short."
+    # --text: a file git would call binary (a NUL byte, or a '-diff' attribute
+    # that the pushed commit itself can set) is still published, so scan it.
+    git -c core.quotePath=false show --text --no-color --no-ext-diff --no-textconv --diff-merges=first-parent \
+        -U0 --format= "$c" > "$TMP/patch.raw" 2> /dev/null || die "cannot read the patch of commit $short."
+    LC_ALL=C tr '\000' ' ' < "$TMP/patch.raw" > "$TMP/patch" || die "cannot read the patch of commit $short."
     awk -v c="$short" -v corpus="$TMP/corpus" -v loc="$TMP/loc" "$PATCH_AWK" "$TMP/patch" \
       || die "cannot parse the patch of commit $short."
   done < "$TMP/commits"
@@ -144,7 +147,7 @@ say_loc() { # $1 commit $2 path/kind $3 line
 report() {
   local what="$1" rc row
   shift
-  grep -n "$@" -- "$TMP/corpus" > "$TMP/hits" 2> /dev/null
+  grep -a -n "$@" -- "$TMP/corpus" > "$TMP/hits" 2> /dev/null
   rc=$?
   case "$rc" in
     0) ;;
