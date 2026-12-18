@@ -292,6 +292,20 @@ else
   if [ "$got" = "echo PUSHED-COPY; exit 0" ] && grep -q 'bootstrap' "$T/sel.out"; then
     ok "push before the scanner is on the default branch: pushed copy, with a bootstrap warning"
   else bad "push before the scanner is on the default branch"; fi
+
+  # Workflow hardening invariants:
+  # - required `content-firewall` job runs ONLY on pull_request_target in environment `content-firewall`
+  # - `push` job is renamed (`content-firewall-push`) and restricted to the default branch in environment `content-firewall`
+  if grep -qE '^  content-firewall:$' "$WORKFLOW" \
+     && grep -qE "^    if: github\.event_name == 'pull_request_target'" "$WORKFLOW" \
+     && [ "$(grep -cE '^    environment: content-firewall$' "$WORKFLOW")" -eq 2 ] \
+     && grep -qE '^  content-firewall-push:$' "$WORKFLOW" \
+     && grep -qE '^    name: content-firewall-push$' "$WORKFLOW" \
+     && grep -qE "^    if: github\.event_name == 'push' && github\.ref == format\('refs/heads/\{0\}', github\.event\.repository\.default_branch\)$" "$WORKFLOW"; then
+    ok "workflow isolates required check to pull_request_target and scopes secrets to content-firewall env on main"
+  else
+    bad "workflow missing pull_request_target / environment / renamed push job isolation"
+  fi
 fi
 
 # Optional: the real list and its probes (printed by number only)

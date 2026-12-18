@@ -1,30 +1,29 @@
 # Content firewall (this fork only)
 
-This fork is public. The `content-firewall` workflow blocks a branch or pull
-request that would publish a secret or a term from a private deny-list. It is
-the server-side twin of a local pre-push hook: it also runs for pushes that
-skip the hook, for edits made in the web UI, and for pull request text.
+This fork is public. The `content-firewall` workflow blocks a pull request or
+push to `main` that would publish a secret or a term from a private deny-list.
+It is the server-side twin of a local pre-push hook: it also runs for edits
+made in the web UI, for pushes that skip the hook, and for pull request text.
 
 ## What it scans
 
-| Event | Scanned |
-|---|---|
-| `pull_request_target` (opened, edited, synchronize, reopened), author is an owner, member or collaborator | every commit the pull request adds to its base (added lines, file names, commit messages, author and committer fields, merge commits against their first parent), the head branch name, the title and the body |
-| `push` to the default branch | the pushed range `before..after` |
-| `push` to any other branch | every commit the default branch does not have, and the branch name |
-| `pull_request_target`, any other author | nothing: blocked before the list is read, with the same output whatever the pull request carries |
+| Event | Job | Scanned |
+|---|---|---|
+| `pull_request_target` targeting `main` (opened, edited, synchronize, reopened), author is an owner, member or collaborator | `content-firewall` (required status check) | every commit the pull request adds to its base (added lines, file names, commit messages, author and committer fields, merge commits against their first parent), the head branch name, the title and the body |
+| `push` to `main` | `content-firewall-push` | the pushed range `before..after` |
+| `pull_request_target`, any other author | `content-firewall` | nothing: blocked before the list is read, with the same output whatever the pull request carries |
 
 Two scanners run: the deny-list (extended regex, case-insensitive) and a secret
 scan (a built-in pattern set plus gitleaks, pinned and sha256-verified).
 
 Pull requests use `pull_request_target`, so the workflow and these scripts
-always come from the base branch. A pull request cannot edit them to switch the
-check off. The pull request head is fetched as data and never executed.
+always come from the base branch (`main`). A pull request cannot edit them to
+switch the check off. The pull request head is fetched as data and never executed.
 
-On `push`, the scripts in this directory are taken from the default branch,
-not from the pushed commit: a branch that edits `scan.sh` is still scanned by
-the default branch's copy. Until the default branch carries the scanner, the
-pushed copy runs and the log says `bootstrap`.
+The push job is named `content-firewall-push` (not `content-firewall`), so only
+the base-ref `pull_request_target` job satisfies the required `content-firewall`
+status check on `main`. Both jobs use the `content-firewall` GitHub Actions
+environment whose deployment-branch policy allows `main` only.
 
 ## Fails closed
 
@@ -48,37 +47,35 @@ return, a NUL or a byte-order mark, or any git, grep or gitleaks step errors.
 The list is written under `$RUNNER_TEMP`, deleted at the end of the job, and
 never uploaded.
 
-## What this does not stop
+## Protection model
 
-On `push`, GitHub runs the workflow file as it is in the pushed commit. A
-writer who edits `.github/workflows/content-firewall.yml`, or adds another
-workflow with a job named `content-firewall`, can produce a passing
-`content-firewall` check on that commit, and the required check on `main` is
-matched by that name and the GitHub Actions app. Taking the scripts from the
-default branch stops an edited `scan.sh`; it does not stop an edited workflow.
-Closing that needs a setting outside the pushed tree (for example: `main`
-accepts changes only through pull requests, with code-owner review of
-`.github/**`, or a check that only a credential limited to the default
-branch can post). Writers can also read the Actions secrets, including the
-deploy key.
+- `main` accepts changes only through pull requests (`allow_force_pushes` and
+  `allow_deletions` disabled, `enforce_admins` enabled).
+- `.github/CODEOWNERS` covers `.github/**` and `.github/content-firewall/**`;
+  branch protection requires code-owner review, dismisses stale approvals on
+  push, and requires approval of the most recent push.
+- The deploy key and repository pointer live in the `content-firewall`
+  environment (deployment-branch policy: `main` only), not in repository-level
+  Actions secrets, so a pushed non-main branch cannot read them.
 
 ## Setup (repository admin)
 
 1. In the private repository that holds the list, add a **read-only deploy
    key** (Settings, Deploy keys, "Allow write access" unchecked). Generate it
    with `ssh-keygen -t ed25519 -N '' -C content-firewall -f ./cf_key`.
-2. In this repository, add three Actions secrets (Settings, Secrets and
-   variables, Actions):
+2. Create the `content-firewall` environment on this repository with a custom
+   deployment-branch policy allowing `main` only.
+3. Add these secrets to the **`content-firewall` environment** (never as
+   repository-level Actions secrets):
    - `DENY_LIST_DEPLOY_KEY`: the private key file content (`cf_key`).
    - `DENY_LIST_REPO`: `owner/name` of the private repository.
    - `DENY_LIST_PATH` (optional): path of the list in that repository; the
      default is `firewall/deny-terms.txt`. The list is read from its default
      branch.
    Then delete the local key files.
-3. Make `content-firewall` a required status check on `main`.
-
-Note: anyone with write access to this repository can change a workflow on a
-pushed branch and read these secrets. The key is read-only on one repository.
+4. Make `content-firewall` a required status check on `main`, with PR-only
+   merges, code-owner review, stale-approval dismissal, last-push approval, and
+   `enforce_admins`.
 
 ## Self-test
 
